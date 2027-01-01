@@ -7,12 +7,14 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
+from dateutil.rrule import rrulestr
 from ics import Calendar, Event
 
 logger = logging.getLogger(__name__)
 
 DATE_FORMAT = "%d. %m. %Y"
 DEFAULT_TIMEZONE = "Europe/Prague"
+RECURRENCE_DAYS_AHEAD = 365
 
 
 class CalendarData:
@@ -20,7 +22,6 @@ class CalendarData:
         self.data: dict[str, list[dict[str, Any]]] = {}
         self.update_interval = update_interval or int(os.environ.get("UPDATE_INTERVAL", "60"))
         self.url = os.environ.get("ICS_URL")
-        # Domain whose organizer addresses get shortened to "First L.".
         self.organizer_domain = os.environ.get("ORGANIZER_DOMAIN", "")
         self.request_timeout = int(os.environ.get("FETCH_TIMEOUT", "30"))
         self.started_at = datetime.now(UTC)
@@ -30,11 +31,14 @@ class CalendarData:
 
     @staticmethod
     def load_timezone(name: str) -> ZoneInfo:
-        """Resolve a tz name, falling back rather than crashing at import time."""
         try:
             return ZoneInfo(name)
         except (ZoneInfoNotFoundError, ValueError):
-            logger.warning("Unknown TIMEZONE %r, falling back to %s", name, DEFAULT_TIMEZONE)
+            logger.warning(
+                "Unknown TIMEZONE %r, falling back to %s",
+                name,
+                DEFAULT_TIMEZONE,
+            )
             return ZoneInfo(DEFAULT_TIMEZONE)
 
     async def update_data(self) -> None:
@@ -44,8 +48,10 @@ class CalendarData:
                 self.last_success = datetime.now(UTC)
                 logger.info("Calendar refreshed: %d day(s) of events", len(self.data))
             except Exception:
-                # Keep serving the last good data rather than blanking the board.
-                logger.exception("Failed to refresh calendar data from %s", self.url)
+                logger.exception(
+                    "Failed to refresh calendar data from %s",
+                    self.url,
+                )
             await asyncio.sleep(self.update_interval)
 
     async def fetch_calendar_data(self) -> dict[str, list[dict[str, Any]]]:
@@ -58,34 +64,145 @@ class CalendarData:
                 response.raise_for_status()
                 text = await response.text()
 
-        # Parsing is CPU-bound; do it after the connection is released.
         return self.build_events(text, datetime.now(UTC))
 
-    def build_events(self, ics_text: str, now: datetime) -> dict[str, list[dict[str, Any]]]:
+    @staticmethod
+    def get_rrule(event: Event) -> str | None:
+        """Read the RRULE stored in the event's extra ContentLines."""
+        for item in event.extra:
+            if getattr(item, "name", "").upper() == "RRULE":
+                return str(item.value).strip()
+        return None
+
+    def build_events(
+        self,
+        ics_text: str,
+        now: datetime,
+    ) -> dict[str, list[dict[str, Any]]]:
         cutoff = now - timedelta(days=1)
+        recurrence_limit = now + timedelta(days=RECURRENCE_DAYS_AHEAD)
         output: dict[str, list[dict[str, Any]]] = {}
 
-        for event in Calendar(ics_text).timeline:
-            # Filter on the end so multi-day events still in progress survive.
-            if event.end.datetime <= cutoff:
+        calendar = Calendar(ics_text)
+
+        for event in calendar.timeline:
+            original_start = event.begin.datetime
+            original_end = event.end.datetime
+            duration = original_end - original_start
+
+            rule_text = self.get_rrule(event)
+
+            if not rule_text:
+                # Einzeltermine bleiben wie bisher zeitlich unbegrenzt erhalten,
+                # sofern sie nicht bereits vollständig vergangen sind.
+                if original_end <= cutoff:
+                    continue
+
+                self.add_event(
+                    output,
+                    event,
+                    original_start,
+                    original_end,
+                )
                 continue
-            day_key, entry = self.process_event(event)
-            output.setdefault(day_key, []).append(entry)
 
-        return output
+            # Wiederholungen nur im gewünschten Zeitfenster erzeugen.
+            # Der Rückblick um die Ereignisdauer berücksichtigt auch laufende
+            # mehrtägige Wiederholungen.
+            lower_bound = cutoff - duration
 
-    def process_event(self, event: Event) -> tuple[str, dict[str, Any]]:
+            try:
+                rule = rrulestr(rule_text, dtstart=original_start)
+                occurrences = rule.between(
+                    lower_bound,
+                    recurrence_limit,
+                    inc=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Could not expand RRULE %r for event %r",
+                    rule_text,
+                    event.name,
+                )
+                # Bei fehlerhafter RRULE wenigstens den Originaltermin behalten.
+                if original_end > cutoff:
+                    self.add_event(
+                        output,
+                        event,
+                        original_start,
+                        original_end,
+                    )
+                continue
+
+            for occurrence_start in occurrences:
+                occurrence_end = occurrence_start + duration
+
+                if occurrence_end <= cutoff:
+                    continue
+
+                self.add_event(
+                    output,
+                    event,
+                    occurrence_start,
+                    occurrence_end,
+                )
+
+        # Alle Termine eines Tages gemeinsam chronologisch sortieren.
+        for entries in output.values():
+            entries.sort(
+                key=lambda entry: (
+                    entry["begin_epoch"],
+                    entry["end_epoch"],
+                )
+            )
+
+        return dict(sorted(
+            output.items(),
+            key=lambda item: datetime.strptime(item[0], DATE_FORMAT).date()
+        ))
+
+    def add_event(
+        self,
+        output: dict[str, list[dict[str, Any]]],
+        event: Event,
+        begin: datetime,
+        end: datetime,
+    ) -> None:
+        day_key, entry = self.process_event(event, begin, end)
+        output.setdefault(day_key, []).append(entry)
+
+    def process_event(
+        self,
+        event: Event,
+        begin_datetime: datetime | None = None,
+        end_datetime: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         all_day = bool(getattr(event, "all_day", False))
-        begin = event.begin.astimezone(self.local_tz)
-        end = event.end.astimezone(self.local_tz)
 
-        # All-day events carry no meaningful time, and converting them across
-        # zones can push them onto the wrong calendar day.
-        key_date: date = event.begin.date() if all_day else begin.date()
+        if begin_datetime is None:
+            begin_datetime = event.begin.datetime
+        if end_datetime is None:
+            end_datetime = event.end.datetime
+
+        begin = begin_datetime.astimezone(self.local_tz)
+        end = end_datetime.astimezone(self.local_tz)
+
+        # Bei Ganztagsterminen das Datum des ursprünglichen Kalendertages
+        # verwenden, statt es durch eine Zeitzonenumrechnung zu verschieben.
+        key_date: date = (
+            begin_datetime.date() if all_day else begin.date()
+        )
         day_key = key_date.strftime(DATE_FORMAT)
 
-        hue = key_date.day * 10 if key_date.day % 2 == 0 else 360 - key_date.day * 10
-        organizer = self.extract_organizer(event.organizer, event.description)
+        hue = (
+            key_date.day * 10
+            if key_date.day % 2 == 0
+            else 360 - key_date.day * 10
+        )
+        organizer = self.extract_organizer(
+            event.organizer,
+            event.description,
+        )
 
         entry: dict[str, Any] = {
             "begin": "" if all_day else begin.strftime("%H:%M"),
@@ -101,14 +218,26 @@ class CalendarData:
         }
 
         all_strings = " ".join(
-            str(entry[k]) for k in ("name", "location", "organizer", "begin", "end", "description")
+            str(entry[k])
+            for k in (
+                "name",
+                "location",
+                "organizer",
+                "begin",
+                "end",
+                "description",
+            )
         )
         entry["all_strings"] = all_strings
         entry["all_strings_date"] = f"{all_strings} {day_key}"
 
         return day_key, entry
 
-    def extract_organizer(self, organizer: str | None, description: str | None) -> str:
+    def extract_organizer(
+        self,
+        organizer: str | None,
+        description: str | None,
+    ) -> str:
         names = self.get_names(description or "")
         if names:
             return ", ".join(names)
