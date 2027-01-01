@@ -22,6 +22,7 @@ class CalendarData:
         self.data: dict[str, list[dict[str, Any]]] = {}
         self.update_interval = update_interval or int(os.environ.get("UPDATE_INTERVAL", "60"))
         self.url = os.environ.get("ICS_URL")
+        # Domain whose organizer addresses get shortened to "First L."
         self.organizer_domain = os.environ.get("ORGANIZER_DOMAIN", "")
         self.request_timeout = int(os.environ.get("FETCH_TIMEOUT", "30"))
         self.started_at = datetime.now(UTC)
@@ -31,6 +32,7 @@ class CalendarData:
 
     @staticmethod
     def load_timezone(name: str) -> ZoneInfo:
+        """Resolve a tz name, falling back rather than crashing at import time."""
         try:
             return ZoneInfo(name)
         except (ZoneInfoNotFoundError, ValueError):
@@ -48,6 +50,7 @@ class CalendarData:
                 self.last_success = datetime.now(UTC)
                 logger.info("Calendar refreshed: %d day(s) of events", len(self.data))
             except Exception:
+                # Keep serving the last good data rather than blanking the board.
                 logger.exception(
                     "Failed to refresh calendar data from %s",
                     self.url,
@@ -64,6 +67,7 @@ class CalendarData:
                 response.raise_for_status()
                 text = await response.text()
 
+        # Parsing is CPU-bound; do it after the connection is released.
         return self.build_events(text, datetime.now(UTC))
 
     @staticmethod
@@ -93,6 +97,7 @@ class CalendarData:
             rule_text = self.get_rrule(event)
 
             if not rule_text:
+                # Filter on the end so multi-day events still in progress survive.
                 if original_end <= cutoff:
                     continue
 
@@ -131,6 +136,7 @@ class CalendarData:
             for occurrence_start in occurrences:
                 occurrence_end = occurrence_start + duration
 
+                # Filter on the end so multi-day events still in progress survive.
                 if occurrence_end <= cutoff:
                     continue
 
@@ -140,7 +146,7 @@ class CalendarData:
                     occurrence_start,
                     occurrence_end,
                 )
-     for entries in output.values():
+        for entries in output.values():
             entries.sort(
                 key=lambda entry: (
                     entry["begin_epoch"],
@@ -148,10 +154,9 @@ class CalendarData:
                 )
             )
 
-        return dict(sorted(
-            output.items(),
-            key=lambda item: datetime.strptime(item[0], DATE_FORMAT).date()
-        ))
+        return dict(
+            sorted(output.items(), key=lambda item: datetime.strptime(item[0], DATE_FORMAT).date())
+        )
 
     def add_event(
         self,
@@ -179,16 +184,12 @@ class CalendarData:
         begin = begin_datetime.astimezone(self.local_tz)
         end = end_datetime.astimezone(self.local_tz)
 
-        key_date: date = (
-            begin_datetime.date() if all_day else begin.date()
-        )
+        # All-day events carry no meaningful time, and converting them across
+        # zones can push them onto the wrong calendar day.
+        key_date: date = begin_datetime.date() if all_day else begin.date()
         day_key = key_date.strftime(DATE_FORMAT)
 
-        hue = (
-            key_date.day * 10
-            if key_date.day % 2 == 0
-            else 360 - key_date.day * 10
-        )
+        hue = key_date.day * 10 if key_date.day % 2 == 0 else 360 - key_date.day * 10
         organizer = self.extract_organizer(
             event.organizer,
             event.description,
