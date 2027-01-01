@@ -93,8 +93,6 @@ class CalendarData:
             rule_text = self.get_rrule(event)
 
             if not rule_text:
-                # Einzeltermine bleiben wie bisher zeitlich unbegrenzt erhalten,
-                # sofern sie nicht bereits vollständig vergangen sind.
                 if original_end <= cutoff:
                     continue
 
@@ -106,9 +104,6 @@ class CalendarData:
                 )
                 continue
 
-            # Wiederholungen nur im gewünschten Zeitfenster erzeugen.
-            # Der Rückblick um die Ereignisdauer berücksichtigt auch laufende
-            # mehrtägige Wiederholungen.
             lower_bound = cutoff - duration
 
             try:
@@ -124,7 +119,6 @@ class CalendarData:
                     rule_text,
                     event.name,
                 )
-                # Bei fehlerhafter RRULE wenigstens den Originaltermin behalten.
                 if original_end > cutoff:
                     self.add_event(
                         output,
@@ -146,9 +140,7 @@ class CalendarData:
                     occurrence_start,
                     occurrence_end,
                 )
-
-        # Alle Termine eines Tages gemeinsam chronologisch sortieren.
-        for entries in output.values():
+     for entries in output.values():
             entries.sort(
                 key=lambda entry: (
                     entry["begin_epoch"],
@@ -187,8 +179,6 @@ class CalendarData:
         begin = begin_datetime.astimezone(self.local_tz)
         end = end_datetime.astimezone(self.local_tz)
 
-        # Bei Ganztagsterminen das Datum des ursprünglichen Kalendertages
-        # verwenden, statt es durch eine Zeitzonenumrechnung zu verschieben.
         key_date: date = (
             begin_datetime.date() if all_day else begin.date()
         )
