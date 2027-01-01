@@ -120,3 +120,80 @@ def test_unknown_timezone_falls_back_rather_than_raising(monkeypatch):
     from calendar_data import CalendarData
 
     assert str(CalendarData().local_tz) == "Europe/Prague"
+
+
+RECURRING_EVENT = """
+    BEGIN:VEVENT
+    UID:recurring@test
+    DTSTAMP:20260810T120000Z
+    DTSTART:20260811T090000Z
+    DTEND:20260811T100000Z
+    SUMMARY:Weekly meeting
+    RRULE:FREQ=WEEKLY;COUNT=3
+    END:VEVENT
+"""
+
+RECURRING_WITH_EXDATE = """
+    BEGIN:VEVENT
+    UID:exdate@test
+    DTSTAMP:20260810T120000Z
+    DTSTART:20260811T090000Z
+    DTEND:20260811T100000Z
+    SUMMARY:Weekly meeting
+    RRULE:FREQ=WEEKLY;COUNT=3
+    EXDATE:20260818T090000Z
+    END:VEVENT
+"""
+
+MOVED_RECURRING_EVENT = """
+    BEGIN:VEVENT
+    UID:moved@test
+    DTSTAMP:20260810T120000Z
+    DTSTART:20260811T090000Z
+    DTEND:20260811T100000Z
+    SUMMARY:Weekly meeting
+    RRULE:FREQ=WEEKLY;COUNT=3
+    END:VEVENT
+    BEGIN:VEVENT
+    UID:moved@test
+    DTSTAMP:20260810T120000Z
+    RECURRENCE-ID:20260811T090000Z
+    DTSTART:20260812T110000Z
+    DTEND:20260812T120000Z
+    SUMMARY:Weekly meeting
+    END:VEVENT
+"""
+
+
+def test_recurring_event_generates_all_occurrences(calendar_data):
+    events = calendar_data.build_events(make_ics(RECURRING_EVENT), NOW)
+
+    assert list(events) == [
+        "11. 08. 2026",
+        "18. 08. 2026",
+        "25. 08. 2026",
+    ]
+    assert all(entry["name"] == "Weekly meeting" for day in events.values() for entry in day)
+
+
+def test_exdate_skips_excluded_occurrence(calendar_data):
+    events = calendar_data.build_events(make_ics(RECURRING_WITH_EXDATE), NOW)
+
+    assert list(events) == [
+        "11. 08. 2026",
+        "25. 08. 2026",
+    ]
+
+
+def test_recurrence_id_moves_occurrence_without_duplicate(calendar_data):
+    events = calendar_data.build_events(make_ics(MOVED_RECURRING_EVENT), NOW)
+
+    assert list(events) == [
+        "12. 08. 2026",
+        "18. 08. 2026",
+        "25. 08. 2026",
+    ]
+
+    moved_entry = events["12. 08. 2026"][0]
+    assert moved_entry["begin"] == "13:00"
+    assert moved_entry["end"] == "14:00"

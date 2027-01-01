@@ -89,6 +89,37 @@ class CalendarData:
 
         calendar = Calendar(ics_text)
 
+        def parse_recurrence_date(item: Any, fallback_tz: Any) -> datetime:
+            value = str(item.value).strip()
+            params = getattr(item, "params", {}) or {}
+            tzid = params.get("TZID")
+
+            if isinstance(tzid, list):
+                tzid = tzid[0] if tzid else None
+
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+            if parsed.tzinfo is None:
+                if tzid:
+                    parsed = parsed.replace(tzinfo=ZoneInfo(tzid))
+                elif fallback_tz is not None:
+                    parsed = parsed.replace(tzinfo=fallback_tz)
+                else:
+                    parsed = parsed.replace(tzinfo=UTC)
+
+            return parsed
+
+        moved_occurrences: dict[str, set[datetime]] = {}
+
+        for candidate in calendar.events:
+            for item in candidate.extra:
+                if getattr(item, "name", "").upper() == "RECURRENCE-ID":
+                    recurrence_id = parse_recurrence_date(
+                        item,
+                        candidate.begin.datetime.tzinfo,
+                    )
+                    moved_occurrences.setdefault(candidate.uid, set()).add(recurrence_id)
+
         for event in calendar.timeline:
             original_start = event.begin.datetime
             original_end = event.end.datetime
@@ -101,21 +132,52 @@ class CalendarData:
                 if original_end <= cutoff:
                     continue
 
-                self.add_event(
-                    output,
-                    event,
-                    original_start,
-                    original_end,
-                )
+                self.add_event(output, event, original_start, original_end)
                 continue
+
+            exclusions: set[datetime] = set()
+
+            for item in event.extra:
+                if getattr(item, "name", "").upper() == "EXDATE":
+                    for value in str(item.value).split(","):
+                        exclusion_item = type(
+                            "Exclusion",
+                            (),
+                            {
+                                "value": value,
+                                "params": getattr(item, "params", {}),
+                            },
+                        )()
+                        exclusions.add(
+                            parse_recurrence_date(
+                                exclusion_item,
+                                original_start.tzinfo,
+                            )
+                        )
 
             lower_bound = cutoff - duration
 
+            is_all_day = bool(getattr(event, "all_day", False))
+
+            if is_all_day:
+                rule_text = re.sub(
+                    r"UNTIL=(\\d{8})T\\d{6}Z",
+                    r"UNTIL=\\1",
+                    rule_text,
+                )
+                rule_start = original_start.replace(tzinfo=None)
+                rule_lower = lower_bound.replace(tzinfo=None)
+                rule_limit = recurrence_limit.replace(tzinfo=None)
+            else:
+                rule_start = original_start
+                rule_lower = lower_bound
+                rule_limit = recurrence_limit
+
             try:
-                rule = rrulestr(rule_text, dtstart=original_start)
+                rule = rrulestr(rule_text, dtstart=rule_start)
                 occurrences = rule.between(
-                    lower_bound,
-                    recurrence_limit,
+                    rule_lower,
+                    rule_limit,
                     inc=True,
                 )
             except Exception:
@@ -125,20 +187,25 @@ class CalendarData:
                     event.name,
                 )
                 if original_end > cutoff:
-                    self.add_event(
-                        output,
-                        event,
-                        original_start,
-                        original_end,
-                    )
+                    self.add_event(output, event, original_start, original_end)
                 continue
+
+            moved = moved_occurrences.get(event.uid, set())
 
             for occurrence_start in occurrences:
                 occurrence_end = occurrence_start + duration
 
-                # Filter on the end so multi-day events still in progress survive.
                 if occurrence_end <= cutoff:
                     continue
+
+                if event.all_day:
+                    if any(excluded.date() == occurrence_start.date() for excluded in exclusions):
+                        continue
+                    if any(moved_date.date() == occurrence_start.date() for moved_date in moved):
+                        continue
+                else:
+                    if occurrence_start in exclusions or occurrence_start in moved:
+                        continue
 
                 self.add_event(
                     output,
@@ -146,6 +213,7 @@ class CalendarData:
                     occurrence_start,
                     occurrence_end,
                 )
+
         for entries in output.values():
             entries.sort(
                 key=lambda entry: (
@@ -155,7 +223,10 @@ class CalendarData:
             )
 
         return dict(
-            sorted(output.items(), key=lambda item: datetime.strptime(item[0], DATE_FORMAT).date())
+            sorted(
+                output.items(),
+                key=lambda item: datetime.strptime(item[0], DATE_FORMAT).date(),
+            )
         )
 
     def add_event(
