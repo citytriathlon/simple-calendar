@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 DATE_FORMAT = "%d. %m. %Y"
 DEFAULT_TIMEZONE = "Europe/Prague"
-RECURRENCE_DAYS_AHEAD = 365
+RECURRENCE_DAYS_AHEAD = 93
 
 
 class CalendarData:
