@@ -76,8 +76,8 @@ pytest -q
   point it at, so put it behind a proxy or access control if the feed is not public.
 - Event descriptions are HTML-escaped; newlines are preserved with CSS. Do not
   reintroduce `{% autoescape off %}` — feed content is untrusted.
-- `ics` 0.7.x does not expand `RRULE`, so recurring events may only appear at their
-  first occurrence.
+- Recurring events (`RRULE`) are expanded 93 days ahead. Cancelled occurrences
+  (`EXDATE`) are left out and moved ones (`RECURRENCE-ID`) appear only at their new time.
 
 ## License
 
